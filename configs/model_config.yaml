@@ -1,0 +1,14 @@
+# Model configuration for VQA Models (GRU and Transformer)
+model:
+  type: "gru" # or "transformer"
+  
+  # Image encoder
+  clip_model_name: "openai/clip-vit-base-patch32"
+  
+  # Text encoder
+  gpt2_model_name: "distilgpt2"
+  
+  # Architecture specific params
+  hidden_size: 512
+  num_layers: 2
+  dropout: 0.1

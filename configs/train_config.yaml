@@ -1,0 +1,34 @@
+# Training configuration for VQA Models
+paths:
+  data_dir: "./data/processed/mini_vqa_v2"
+  csv_path: "./data/processed/mini_vqa_v2/metadata.csv"
+  output_dir: "./results/feature_extraction"
+  checkpoint_path: "./checkpoints/feature_extraction_checkpoint.pt"
+  log_csv: "./results/feature_extraction/train_log.csv"
+  loss_graph_path: "./results/feature_extraction/loss_plot.png"
+
+training:
+  batch_size: 16
+  learning_rate: 1e-4
+  num_epochs: 1
+  patience: 2
+  weight_decay: 1e-4
+  seed: 42
+  device: "cuda"
+
+fine_tuning:
+  batch_size: 8
+  num_epochs: 1
+  patience: 5
+  clip_layers_to_unfreeze: 4
+  gpt_layers_to_unfreeze: 4
+  clip_lr: 1e-6
+  gpt_lr: 1e-6
+  other_lr: 5e-4
+
+dataset:
+  question_max_len: 16
+  answer_max_len: 10
+  min_freq: 2
+  test_split: 0.2
+  val_split: 0.5 # 0.5 of the test split -> 10% overall
