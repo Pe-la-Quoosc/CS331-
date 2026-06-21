@@ -1,6 +1,5 @@
 import os
 import sys
-import os
 
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
@@ -9,13 +8,18 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import subprocess
 from torch.utils.data import DataLoader
 from transformers import GPT2Tokenizer
 from tqdm import tqdm
 from sklearn.model_selection import train_test_split
+import mlflow
+import mlflow.pytorch
 from src.models.model_trans import VQAModel
 from src.training.train_trans import VQADataset, Vocab, save_checkpoint, plot_losses
+from src.utils.mlflow_tracker import VQATracker
 
+mlflow.pytorch.autolog()
 
 # ============================================================
 # Optimizer: Different learning rates for model components
@@ -144,7 +148,9 @@ def main():
     PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
     DATA_DIR = os.path.join(PROJECT_ROOT, "data/processed/mini_vqa_v2")
     CSV_PATH = os.path.join(DATA_DIR, "metadata.csv")
-    PRETRAINED_CHECKPOINT = os.path.join(PROJECT_ROOT, "checkpoints/feature_extraction_trans.pt")
+    PRETRAINED_CHECKPOINT = os.path.join(
+        PROJECT_ROOT, "checkpoints/feature_extraction_trans.pt"
+    )
     OUTPUT_DIR = os.path.join(PROJECT_ROOT, "results/fine_tuning_trans")
     FINE_TUNED_CHECKPOINT = os.path.join(
         PROJECT_ROOT, "checkpoints/fine_tuning_trans.pt"
@@ -207,7 +213,9 @@ def main():
     question_tokenizer = GPT2Tokenizer.from_pretrained("distilgpt2")
     if question_tokenizer.pad_token is None:
         question_tokenizer.add_special_tokens({"pad_token": "[PAD]"})
-    model.gpt2_model.resize_token_embeddings(len(question_tokenizer))
+    model.gpt2_model.resize_token_embeddings(
+        len(question_tokenizer), mean_resizing=False
+    )
 
     # Load pretrained weights
     model.load_state_dict(checkpoint["model_state_dict"], strict=False)
@@ -269,15 +277,27 @@ def main():
     logs = []
     counter = 0
 
+    # ---- MLflow Tracking ----
+    tracker = VQATracker(
+        experiment_name="VQA_TRANS",
+        run_name="fine_tuning",
+        tags={"model": "transformer", "phase": "fine_tuning"},
+    )
+    tracker.log_params(config)
+    # -------------------------
+
     for epoch in range(num_epochs):
         print(f"\nFine-tuning Epoch {epoch+1}/{num_epochs}")
         train_loss = train_one_epoch(
             model, train_loader, optimizer, device, vocab, scaler
         )
         val_loss = validate_one_epoch(model, val_loader, device, vocab)
+        current_lr = optimizer.param_groups[0]["lr"]
         print(
-            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {optimizer.param_groups[0]['lr']}"
+            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {current_lr}"
         )
+
+        tracker.log_epoch(epoch + 1, train_loss, val_loss, lr=current_lr)
 
         scheduler.step()
 
@@ -293,7 +313,7 @@ def main():
                 print("Early stopping triggered!")
                 break
 
-        logs.append([epoch + 1, train_loss, val_loss, optimizer.param_groups[0]["lr"]])
+        logs.append([epoch + 1, train_loss, val_loss, current_lr])
 
     # Save logs and plot
     pd.DataFrame(logs, columns=["epoch", "train_loss", "val_loss", "lr"]).to_csv(
@@ -301,8 +321,115 @@ def main():
     )
     plot_losses([x[1] for x in logs], [x[2] for x in logs], save_path=LOSS_GRAPH_PATH)
 
+    # ---- Log artifacts (keep run open for post-training evaluation) ----
+    tracker.log_best_val_loss(best_val_loss)
+    tracker.log_artifact(FINE_TUNED_CHECKPOINT)
+    tracker.log_artifact(LOG_CSV)
+    tracker.log_artifact(LOSS_GRAPH_PATH)
+    # Save vocab.json for provenance and log it
+    vocab_json_path = os.path.abspath(os.path.join(OUTPUT_DIR, "vocab.json"))
+    vocab_dict = {
+        "vocab": vocab.vocab,
+        "word2idx": vocab.word2idx,
+        "idx2word": {str(k): v for k, v in vocab.idx2word.items()},
+        "pad_token_id": vocab.pad_token_id,
+        "bos_token_id": vocab.bos_token_id,
+        "eos_token_id": vocab.eos_token_id,
+        "unk_token_id": vocab.unk_token_id,
+    }
+    try:
+        import json
+
+        with open(vocab_json_path, "w", encoding="utf-8") as f:
+            json.dump(vocab_dict, f, ensure_ascii=False, indent=2)
+        tracker.log_artifact(vocab_json_path)
+    except Exception as e:
+        print("Warning: failed to save/log vocab.json", e)
+
+    # Copy config file into output dir and log it for reproducibility
+    config_src = os.path.abspath(config_path)
+    config_dest = os.path.abspath(os.path.join(OUTPUT_DIR, "config.yaml"))
+    try:
+        import shutil
+
+        shutil.copy(config_src, config_dest)
+        tracker.log_artifact(config_dest)
+    except Exception as e:
+        print("Warning: failed to copy/log config file", e)
+    # Note: do not call tracker.end() here so evaluation can log into same run
+    # ---------------------------------------------------------------------
+
     print(f"Best validation loss: {best_val_loss:.4f}")
     print(f"Fine-tuned model saved to: {FINE_TUNED_CHECKPOINT}")
+
+    # Run evaluation in-process to avoid subprocess crashes and ensure
+    # metrics are logged into the same MLflow run as the fine-tuning job.
+    try:
+        from src.evaluation.test_trans import evaluate, compute_metrics, visualize_predictions
+
+        # Build test dataloader
+        test_dataset = VQADataset(
+            test_df,
+            DATA_DIR,
+            question_tokenizer,
+            vocab,
+            clip_processor=model.clip_preprocess,
+            question_max_len=question_max_len,
+            answer_max_len=answer_max_len,
+        )
+        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+
+        # Run evaluation
+        results = evaluate(model, test_loader, question_tokenizer, vocab, device)
+
+        # Save results CSV
+        results_csv = os.path.join(OUTPUT_DIR, "vqa_test_results.csv")
+        pd.DataFrame(results).to_csv(results_csv, index=False)
+
+        # Compute and log metrics into the same MLflow run
+        metrics = compute_metrics(results)
+        print("Post-training evaluation metrics:")
+        for k, v in metrics.items():
+            print(f"{k}: {v:.4f}")
+
+        try:
+            if mlflow.active_run() is None and getattr(tracker, "_run", None) is not None:
+                mlflow.start_run(run_id=tracker._run.info.run_id)
+            mlflow.log_metrics({k.replace(" ", "_").lower(): float(v) for k, v in metrics.items()})
+        except Exception as e:
+            print("Warning: failed to mlflow.log_metrics", e)
+
+        # Log artifacts and visualizations
+        tracker.log_artifact(results_csv)
+        try:
+            visualize_predictions(results, OUTPUT_DIR, num_samples=10)
+            tracker.log_artifact(os.path.join(OUTPUT_DIR, "0.png"))
+        except Exception:
+            print("Warning: visualization failed, continuing.")
+
+        # Optionally log the PyTorch model under the same run
+        try:
+
+            if mlflow.active_run() is None and getattr(tracker, "_run", None) is not None:
+                mlflow.start_run(run_id=tracker._run.info.run_id)
+
+            mlflow.pytorch.log_model(model, artifact_path="model")
+            run_id = tracker._run.info.run_id
+            registered_name = "VQA_TRANS_trans"
+            mv = mlflow.register_model(f"runs:/{run_id}/model", registered_name)
+            print(f"[MLflow] Registered model {registered_name} version: {mv.version}")
+        except Exception as e:
+            print("[MLflow] Failed to log/register model:", e)
+
+        print("Post-training evaluation completed and logged to MLflow.")
+    except Exception as e:
+        print("Post-training evaluation failed:", e)
+
+    # Ensure we close the MLflow run now that evaluation and registration are attempted
+    try:
+        tracker.end()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":

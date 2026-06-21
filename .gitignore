@@ -44,10 +44,21 @@ venv.bak/
 *.swp
 
 # Project specific ignores
-/data/
+/data/raw/
+/data/processed/
 /checkpoints/
 /results/
 /output/
+/src/evaluation/results/
+
+# Local experiment tracking
+/mlruns/
+/mlflow.db
+
+# Model/data artifacts
+*.pt
+*.pth
+*.ckpt
 
 # macOS
 .DS_Store

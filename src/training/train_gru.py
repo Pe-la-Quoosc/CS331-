@@ -1,7 +1,7 @@
 import os
 import sys
-import os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 import pandas as pd
 import torch
@@ -15,6 +15,8 @@ from collections import Counter
 from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 from src.models.model_gru import VQAModel
+from src.utils.mlflow_tracker import VQATracker
+
 
 def word_tokenize(text):
     if not isinstance(text, str):
@@ -33,14 +35,14 @@ class Vocab:
         self.idx2word = None
 
         # special tokens
-        self.pad = '<pad>'
-        self.bos = '<bos>'
-        self.eos = '<eos>'
-        self.unk = '<unk>'
+        self.pad = "<pad>"
+        self.bos = "<bos>"
+        self.eos = "<eos>"
+        self.unk = "<unk>"
 
     def build_vocab(self, df, min_freq=1):
         counter = Counter()
-        for ans in df['answer']:
+        for ans in df["answer"]:
             tokens = word_tokenize(ans)
             counter.update(tokens)
 
@@ -49,7 +51,7 @@ class Vocab:
         vocab = [self.pad, self.bos, self.eos, self.unk] + vocab
         word2idx = {word: idx for idx, word in enumerate(vocab)}
         idx2word = {idx: word for word, idx in word2idx.items()}
-        
+
         self.vocab = vocab
         self.word2idx = word2idx
         self.idx2word = idx2word
@@ -74,7 +76,7 @@ class Vocab:
             token_ids += [self.pad_token_id] * (max_len - len(token_ids))
         else:
             token_ids = token_ids[:max_len]
-        
+
         return token_ids
 
     def decoder(self, token_ids):
@@ -85,15 +87,23 @@ class Vocab:
             if idx in (self.pad_token_id, self.bos_token_id):
                 continue
             tokens.append(self.idx2word.get(idx, "<unk>"))
-        return ' '.join(tokens).strip()
+        return " ".join(tokens).strip()
 
 
 # ==================================================
 # 2. VQA DATASET WITH SEPARATE LENGTHS
 # ==================================================
 class VQADataset(Dataset):
-    def __init__(self, df, img_dir, question_tokenizer, text_processor, clip_processor, 
-                 question_max_len=32, answer_max_len=16):  # Different lengths
+    def __init__(
+        self,
+        df,
+        img_dir,
+        question_tokenizer,
+        text_processor,
+        clip_processor,
+        question_max_len=32,
+        answer_max_len=16,
+    ):  # Different lengths
         self.df = df
         self.img_dir = img_dir
         self.question_tokenizer = question_tokenizer
@@ -107,20 +117,20 @@ class VQADataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.df.iloc[idx]
-        img_path = os.path.join(self.img_dir, row['image_path'])
-        image = Image.open(img_path).convert('RGB')
-        question = row['question']
-        answer = row['answer']
+        img_path = os.path.join(self.img_dir, row["image_path"])
+        image = Image.open(img_path).convert("RGB")
+        question = row["question"]
+        answer = row["answer"]
 
         # Tokenize question with question max length
         question_tokenized = self.question_tokenizer(
-            question, 
-            padding='max_length', 
+            question,
+            padding="max_length",
             truncation=True,
-            max_length=self.question_max_len, 
-            return_tensors='pt'
+            max_length=self.question_max_len,
+            return_tensors="pt",
         )
-        
+
         # Tokenize answer with answer max length
         answer_ids = self.text_processor.encoder(answer, max_len=self.answer_max_len)
 
@@ -128,11 +138,11 @@ class VQADataset(Dataset):
         image = self.clip_processor(image)
 
         return {
-            'image_path': img_path,
-            'image': image,
-            'question_ids': question_tokenized['input_ids'].squeeze(0),
-            'question_mask': question_tokenized['attention_mask'].squeeze(0),
-            'answer_ids': torch.tensor(answer_ids, dtype=torch.long)
+            "image_path": img_path,
+            "image": image,
+            "question_ids": question_tokenized["input_ids"].squeeze(0),
+            "question_mask": question_tokenized["attention_mask"].squeeze(0),
+            "answer_ids": torch.tensor(answer_ids, dtype=torch.long),
         }
 
 
@@ -140,23 +150,27 @@ class VQADataset(Dataset):
 # 3. Utility Functions
 # ====================================
 def save_checkpoint(model, optimizer, epoch, vocab, path):
-    torch.save({
-        'epoch': epoch,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'vocab': vocab.vocab,
-        'word2idx': vocab.word2idx,
-        'idx2word': vocab.idx2word,
-        'pad_token_id': vocab.pad_token_id,
-        'bos_token_id': vocab.bos_token_id,
-        'eos_token_id': vocab.eos_token_id,
-        'unk_token_id': vocab.unk_token_id,
-        'question_max_len': model.question_max_len,
-        'answer_max_len': model.answer_max_len
-    }, path)
+    torch.save(
+        {
+            "epoch": epoch,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": optimizer.state_dict(),
+            "vocab": vocab.vocab,
+            "word2idx": vocab.word2idx,
+            "idx2word": vocab.idx2word,
+            "pad_token_id": vocab.pad_token_id,
+            "bos_token_id": vocab.bos_token_id,
+            "eos_token_id": vocab.eos_token_id,
+            "unk_token_id": vocab.unk_token_id,
+            "question_max_len": model.question_max_len,
+            "answer_max_len": model.answer_max_len,
+        },
+        path,
+    )
+
 
 def plot_losses(train_losses, val_losses, save_path="loss_plot.png"):
-    plt.figure(figsize=(8,6))
+    plt.figure(figsize=(8, 6))
     plt.plot(train_losses, label="Train Loss")
     plt.plot(val_losses, label="Validation Loss")
     plt.xlabel("Epoch")
@@ -173,27 +187,29 @@ def plot_losses(train_losses, val_losses, save_path="loss_plot.png"):
 def train_one_epoch(model, dataloader, optimizer, device, scaler, vocab):
     model.train()
     total_loss = 0
-    criterion = nn.CrossEntropyLoss(ignore_index=vocab.pad_token_id, label_smoothing=0.1)
+    criterion = nn.CrossEntropyLoss(
+        ignore_index=vocab.pad_token_id, label_smoothing=0.1
+    )
 
     for batch in tqdm(dataloader):
         optimizer.zero_grad()
-        images = batch['image'].to(device)
+        images = batch["image"].to(device)
         questions = {
-            'input_ids': batch['question_ids'].to(device),
-            'attention_mask': batch['question_mask'].to(device)
+            "input_ids": batch["question_ids"].to(device),
+            "attention_mask": batch["question_mask"].to(device),
         }
-        answers = batch['answer_ids'].to(device)
+        answers = batch["answer_ids"].to(device)
 
         with torch.amp.autocast(device):
             logits = model(images, questions, answer_input_ids=answers)
 
             # Shift for teacher forcing: predict next token
             shifted_logits = logits[:, :-1, :]  # Remove last token
-            shifted_answers = answers[:, 1:]    # Remove first token (BOS)
+            shifted_answers = answers[:, 1:]  # Remove first token (BOS)
 
             loss = criterion(
-                shifted_logits.reshape(-1, shifted_logits.size(-1)), 
-                shifted_answers.reshape(-1)
+                shifted_logits.reshape(-1, shifted_logits.size(-1)),
+                shifted_answers.reshape(-1),
             )
 
         scaler.scale(loss).backward()
@@ -206,6 +222,7 @@ def train_one_epoch(model, dataloader, optimizer, device, scaler, vocab):
 
     return total_loss / len(dataloader)
 
+
 def validate_one_epoch(model, dataloader, device, vocab):
     model.eval()
     total_loss = 0
@@ -213,22 +230,22 @@ def validate_one_epoch(model, dataloader, device, vocab):
 
     with torch.no_grad():
         for batch in tqdm(dataloader):
-            images = batch['image'].to(device)
+            images = batch["image"].to(device)
             questions = {
-                'input_ids': batch['question_ids'].to(device),
-                'attention_mask': batch['question_mask'].to(device)
+                "input_ids": batch["question_ids"].to(device),
+                "attention_mask": batch["question_mask"].to(device),
             }
-            answers = batch['answer_ids'].to(device)
+            answers = batch["answer_ids"].to(device)
 
             logits = model(images, questions, answer_input_ids=answers)
-            
+
             # Shift for teacher forcing: predict next token
             shifted_logits = logits[:, :-1, :]  # Remove last token
-            shifted_answers = answers[:, 1:]    # Remove first token (BOS)
+            shifted_answers = answers[:, 1:]  # Remove first token (BOS)
 
             loss = criterion(
-                shifted_logits.reshape(-1, shifted_logits.size(-1)), 
-                shifted_answers.reshape(-1)
+                shifted_logits.reshape(-1, shifted_logits.size(-1)),
+                shifted_answers.reshape(-1),
             )
 
             total_loss += loss.item()
@@ -249,17 +266,19 @@ def main():
     # Seeding
     import random
     import numpy as np
+
     torch.manual_seed(42)
     random.seed(42)
     np.random.seed(42)
-    if torch.cuda.is_available(): torch.cuda.manual_seed_all(42)
 
     # Paths
     PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
     DATA_DIR = os.path.join(PROJECT_ROOT, "data/processed/mini_vqa_v2")
     CSV_PATH = os.path.join(DATA_DIR, "metadata.csv")
     OUTPUT_DIR = os.path.join(PROJECT_ROOT, "results/feature_extraction_gru")
-    CHECKPOINT_PATH = os.path.join(PROJECT_ROOT, "checkpoints/feature_extraction_gru.pt")
+    CHECKPOINT_PATH = os.path.join(
+        PROJECT_ROOT, "checkpoints/feature_extraction_gru.pt"
+    )
     LOG_CSV = os.path.join(OUTPUT_DIR, "train_log.csv")
     LOSS_GRAPH_PATH = os.path.join(OUTPUT_DIR, "loss_plot.png")
 
@@ -267,10 +286,11 @@ def main():
 
     # Hyperparameters from Config
     import yaml
+
     config_path = os.path.join(PROJECT_ROOT, "configs", "train_config.yaml")
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
-    
+
     batch_size = config["training"]["batch_size"]
     learning_rate = float(config["training"]["learning_rate"])
     num_epochs = config["training"]["num_epochs"]
@@ -282,12 +302,14 @@ def main():
     val_split = config["dataset"].get("val_split", 0.5)
     answer_max_len = 10
 
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Load CSV
     metadata = pd.read_csv(CSV_PATH)
-    
-    print(f"Using: question_max_len={question_max_len}, answer_max_len={answer_max_len}")
+
+    print(
+        f"Using: question_max_len={question_max_len}, answer_max_len={answer_max_len}"
+    )
 
     # Answer vocabulary
     vocab = Vocab()
@@ -296,21 +318,25 @@ def main():
     print(f"Answer Vocab Size: {answer_vocab_size}")
 
     # Split: 80% train, 10% val, 10% test
-    train_df, test_df = train_test_split(metadata, test_size=test_split, random_state=42)
+    train_df, test_df = train_test_split(
+        metadata, test_size=test_split, random_state=42
+    )
     val_df, test_df = train_test_split(test_df, test_size=val_split, random_state=42)
-    print(f"Train size: {len(train_df)}, Val size: {len(val_df)}, Test size: {len(test_df)}")
+    print(
+        f"Train size: {len(train_df)}, Val size: {len(val_df)}, Test size: {len(test_df)}"
+    )
     print()
 
     # Model with separate lengths
     model = VQAModel(
-        vocab_size=answer_vocab_size, 
+        vocab_size=answer_vocab_size,
         device=device,
         question_max_len=question_max_len,
         answer_max_len=answer_max_len,
         pad_token_id=vocab.pad_token_id,
         bos_token_id=vocab.bos_token_id,
         eos_token_id=vocab.eos_token_id,
-        unk_token_id=vocab.unk_token_id
+        unk_token_id=vocab.unk_token_id,
     ).to(device)
 
     # Tokenizers and processors
@@ -320,27 +346,37 @@ def main():
     # Add PAD token if missing
     if question_tokenizer.pad_token is None:
         question_tokenizer.add_special_tokens({"pad_token": "[PAD]"})
-        model.gpt2_model.resize_token_embeddings(len(question_tokenizer))
+        model.gpt2_model.resize_token_embeddings(
+            len(question_tokenizer), mean_resizing=False
+        )
 
     # Datasets with separate lengths
     train_dataset = VQADataset(
-        train_df, DATA_DIR, question_tokenizer, vocab, 
-        clip_processor=clip_processor, 
-        question_max_len=question_max_len, 
-        answer_max_len=answer_max_len
-    )
-    val_dataset = VQADataset(
-        val_df, DATA_DIR, question_tokenizer, vocab,
+        train_df,
+        DATA_DIR,
+        question_tokenizer,
+        vocab,
         clip_processor=clip_processor,
         question_max_len=question_max_len,
-        answer_max_len=answer_max_len
+        answer_max_len=answer_max_len,
+    )
+    val_dataset = VQADataset(
+        val_df,
+        DATA_DIR,
+        question_tokenizer,
+        vocab,
+        clip_processor=clip_processor,
+        question_max_len=question_max_len,
+        answer_max_len=answer_max_len,
     )
 
     # DataLoaders
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=learning_rate, weight_decay=1e-4
+    )
     scaler = torch.amp.GradScaler(device)
 
     # Training parameters
@@ -349,13 +385,29 @@ def main():
     logs = []
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
 
+    # ---- MLflow Tracking ----
+    tracker = VQATracker(
+        experiment_name="VQA_GRU",
+        run_name="feature_extraction",
+        tags={"model": "gru", "phase": "training"},
+    )
+    tracker.log_params(config)
+    # -------------------------
+
     for epoch in range(num_epochs):
         print(f"\nEpoch {epoch+1}/{num_epochs}")
 
-        train_loss = train_one_epoch(model, train_loader, optimizer, device, scaler, vocab)
+        train_loss = train_one_epoch(
+            model, train_loader, optimizer, device, scaler, vocab
+        )
         val_loss = validate_one_epoch(model, val_loader, device, vocab)
 
-        print(f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {optimizer.param_groups[0]['lr']}")
+        current_lr = optimizer.param_groups[0]["lr"]
+        print(
+            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {current_lr}"
+        )
+
+        tracker.log_epoch(epoch + 1, train_loss, val_loss, lr=current_lr)
 
         scheduler.step()
 
@@ -371,16 +423,55 @@ def main():
                 print("Early stopping triggered!")
                 break
 
-        logs.append([epoch+1, train_loss, val_loss, optimizer.param_groups[0]['lr']])
+        logs.append([epoch + 1, train_loss, val_loss, current_lr])
 
     # Save CSV log
-    log_df = pd.DataFrame(logs, columns=["epoch","train_loss","val_loss","lr"])
+    log_df = pd.DataFrame(logs, columns=["epoch", "train_loss", "val_loss", "lr"])
     log_df.to_csv(LOG_CSV, index=False)
 
     # Plot losses
     plot_losses([x[1] for x in logs], [x[2] for x in logs], save_path=LOSS_GRAPH_PATH)
 
+    # Ensure vocab and config saved and logged
+    vocab_json_path = os.path.abspath(os.path.join(OUTPUT_DIR, "vocab.json"))
+    vocab_dict = {
+        "vocab": vocab.vocab,
+        "word2idx": vocab.word2idx,
+        "idx2word": {str(k): v for k, v in vocab.idx2word.items()},
+        "pad_token_id": vocab.pad_token_id,
+        "bos_token_id": vocab.bos_token_id,
+        "eos_token_id": vocab.eos_token_id,
+        "unk_token_id": vocab.unk_token_id,
+    }
+    with open(vocab_json_path, "w", encoding="utf-8") as f:
+        import json
+
+        json.dump(vocab_dict, f, ensure_ascii=False, indent=2)
+
+    # Copy config file into output dir for provenance
+    config_src = os.path.abspath(config_path)
+    config_dest = os.path.abspath(os.path.join(OUTPUT_DIR, "config.yaml"))
+    try:
+        import shutil
+
+        shutil.copy(config_src, config_dest)
+    except Exception:
+        config_dest = None
+
+    # ---- Log artifacts & finalize MLflow ----
+    tracker.log_best_val_loss(best_val_loss)
+    tracker.log_artifact(CHECKPOINT_PATH)
+    tracker.log_artifact(LOG_CSV)
+    tracker.log_artifact(LOSS_GRAPH_PATH)
+    # log vocab and config
+    tracker.log_artifact(vocab_json_path)
+    if config_dest and os.path.exists(config_dest):
+        tracker.log_artifact(config_dest)
+    tracker.end()
+    # -----------------------------------------
+
     print("Training complete!")
+
 
 if __name__ == "__main__":
     main()

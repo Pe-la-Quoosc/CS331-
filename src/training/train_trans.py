@@ -1,7 +1,7 @@
 import os
 import sys
-import os
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "../..")))
 
 import pandas as pd
 import torch
@@ -14,6 +14,7 @@ from collections import Counter
 from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 from src.models.model_trans import VQAModel
+from src.utils.mlflow_tracker import VQATracker
 
 
 def word_tokenize(text):
@@ -300,6 +301,7 @@ def validate_one_epoch(model, dataloader, device, vocab):
 # 5. Main Training Loop
 # ====================================
 def main():
+
     print()
     print("# =================================================")
     print("# VQA: Feature Extraction")
@@ -321,7 +323,9 @@ def main():
     DATA_DIR = os.path.join(PROJECT_ROOT, "data/processed/mini_vqa_v2")
     CSV_PATH = os.path.join(DATA_DIR, "metadata.csv")
     OUTPUT_DIR = os.path.join(PROJECT_ROOT, "results/feature_extraction_trans")
-    CHECKPOINT_PATH = os.path.join(PROJECT_ROOT, "checkpoints/feature_extraction_trans.pt")
+    CHECKPOINT_PATH = os.path.join(
+        PROJECT_ROOT, "checkpoints/feature_extraction_trans.pt"
+    )
     LOG_CSV = os.path.join(OUTPUT_DIR, "train_log.csv")
     LOSS_GRAPH_PATH = os.path.join(OUTPUT_DIR, "loss_plot.png")
 
@@ -329,10 +333,11 @@ def main():
 
     # Hyperparameters from Config
     import yaml
+
     config_path = os.path.join(PROJECT_ROOT, "configs", "train_config.yaml")
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
-    
+
     batch_size = config["training"]["batch_size"]
     learning_rate = float(config["training"]["learning_rate"])
     num_epochs = config["training"]["num_epochs"]
@@ -360,7 +365,9 @@ def main():
     print(f"Answer Vocab Size: {answer_vocab_size}")
 
     # Split: 80% train, 10% val, 10% test
-    train_df, test_df = train_test_split(metadata, test_size=test_split, random_state=42)
+    train_df, test_df = train_test_split(
+        metadata, test_size=test_split, random_state=42
+    )
     val_df, test_df = train_test_split(test_df, test_size=val_split, random_state=42)
     print(
         f"Train size: {len(train_df)}, Val size: {len(val_df)}, Test size: {len(test_df)}"
@@ -386,7 +393,9 @@ def main():
     # Add PAD token if missing
     if question_tokenizer.pad_token is None:
         question_tokenizer.add_special_tokens({"pad_token": "[PAD]"})
-        model.gpt2_model.resize_token_embeddings(len(question_tokenizer))
+        model.gpt2_model.resize_token_embeddings(
+            len(question_tokenizer), mean_resizing=False
+        )
 
     # Datasets with separate lengths
     train_dataset = VQADataset(
@@ -438,6 +447,15 @@ def main():
     logs = []
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=num_epochs)
 
+    # ---- MLflow Tracking ----
+    tracker = VQATracker(
+        experiment_name="VQA_TRANS",
+        run_name="feature_extraction",
+        tags={"model": "transformer", "phase": "training"},
+    )
+    tracker.log_params(config)
+    # -------------------------
+
     for epoch in range(num_epochs):
         print(f"\nEpoch {epoch+1}/{num_epochs}")
 
@@ -446,9 +464,12 @@ def main():
         )
         val_loss = validate_one_epoch(model, val_loader, device, vocab)
 
+        current_lr = optimizer.param_groups[0]["lr"]
         print(
-            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {optimizer.param_groups[0]['lr']}"
+            f"Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | LR: {current_lr}"
         )
+
+        tracker.log_epoch(epoch + 1, train_loss, val_loss, lr=current_lr)
 
         scheduler.step()
 
@@ -464,7 +485,7 @@ def main():
                 print("Early stopping triggered!")
                 break
 
-        logs.append([epoch + 1, train_loss, val_loss, optimizer.param_groups[0]["lr"]])
+        logs.append([epoch + 1, train_loss, val_loss, current_lr])
 
     # Save CSV log
     log_df = pd.DataFrame(logs, columns=["epoch", "train_loss", "val_loss", "lr"])
@@ -472,6 +493,44 @@ def main():
 
     # Plot losses
     plot_losses([x[1] for x in logs], [x[2] for x in logs], save_path=LOSS_GRAPH_PATH)
+
+    # Ensure vocab and config saved and logged
+    vocab_json_path = os.path.abspath(os.path.join(OUTPUT_DIR, "vocab.json"))
+    vocab_dict = {
+        "vocab": vocab.vocab,
+        "word2idx": vocab.word2idx,
+        "idx2word": {str(k): v for k, v in vocab.idx2word.items()},
+        "pad_token_id": vocab.pad_token_id,
+        "bos_token_id": vocab.bos_token_id,
+        "eos_token_id": vocab.eos_token_id,
+        "unk_token_id": vocab.unk_token_id,
+    }
+    with open(vocab_json_path, "w", encoding="utf-8") as f:
+        import json
+
+        json.dump(vocab_dict, f, ensure_ascii=False, indent=2)
+
+    # Copy config file into output dir for provenance
+    config_src = os.path.abspath(config_path)
+    config_dest = os.path.abspath(os.path.join(OUTPUT_DIR, "config.yaml"))
+    try:
+        import shutil
+
+        shutil.copy(config_src, config_dest)
+    except Exception:
+        config_dest = None
+
+    # ---- Log artifacts & finalize MLflow ----
+    tracker.log_best_val_loss(best_val_loss)
+    tracker.log_artifact(CHECKPOINT_PATH)
+    tracker.log_artifact(LOG_CSV)
+    tracker.log_artifact(LOSS_GRAPH_PATH)
+    # log vocab and config
+    tracker.log_artifact(vocab_json_path)
+    if config_dest and os.path.exists(config_dest):
+        tracker.log_artifact(config_dest)
+    tracker.end()
+    # -----------------------------------------
 
     print("Training complete!")
 

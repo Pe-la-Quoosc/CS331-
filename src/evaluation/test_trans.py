@@ -11,11 +11,15 @@ from transformers import GPT2Tokenizer
 from tqdm import tqdm
 from sklearn.model_selection import train_test_split
 from src.models.model_trans import VQAModel
-from train import VQADataset, Vocab
+from src.training.train_trans import VQADataset, Vocab
 import sacrebleu
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from PIL import Image
 import textwrap
+import mlflow
+from src.utils.mlflow_tracker import VQATracker
 
 
 # ==================================================
@@ -202,8 +206,11 @@ def main():
     # Load CSV
     metadata = pd.read_csv(CSV_PATH)
 
-    # Load checkpoint
-    checkpoint = torch.load(CHECKPOINT_PATH, map_location=device)
+    # Load checkpoint (prefer weights_only when available)
+    try:
+        checkpoint = torch.load(CHECKPOINT_PATH, map_location=device, weights_only=True)
+    except TypeError:
+        checkpoint = torch.load(CHECKPOINT_PATH, map_location=device)
 
     # Get sequence lengths from checkpoint or use defaults
     question_max_len = checkpoint.get("question_max_len", 16)
@@ -289,20 +296,95 @@ def main():
     for k, v in metrics.items():
         print(f"{k}: {v:.4f}")
 
-    # Print sample predictions
-    print("\n=== SAMPLE PREDICTIONS ===")
-    for i in range(min(5, len(results))):
-        print(f"Sample {i + 1}:")
-        print(f"  Question:   {results[i]['question']}")
-        print(f"  Answer:     {results[i]['answer']}")
-        print(f"  Prediction: {results[i]['pred']}")
-        print()
+    # Log metrics, artifacts and register model to MLflow
+    try:
+        run_name = os.path.basename(CHECKPOINT_PATH)
+        with VQATracker(experiment_name="VQA_TRANS", run_name=run_name, tags={"checkpoint": run_name, "model": "transformer"}) as tracker:
+            # normalize metric keys for MLflow
+            try:
+                if mlflow.active_run() is None and getattr(tracker, "_run", None) is not None:
+                    mlflow.start_run(run_id=tracker._run.info.run_id)
+                mlflow.log_metrics({k.replace(" ", "_").lower(): float(v) for k, v in metrics.items()})
+            except Exception as e:
+                print("Warning: failed to mlflow.log_metrics", e)
+            # Save vocab.json
+            OUTPUT_DIR_ABS = os.path.abspath(OUTPUT_DIR)
+            os.makedirs(OUTPUT_DIR_ABS, exist_ok=True)
+            vocab_json_path = os.path.join(OUTPUT_DIR_ABS, "vocab.json")
+            vocab_dict = {
+                "vocab": vocab.vocab,
+                "word2idx": vocab.word2idx,
+                "idx2word": {str(k): v for k, v in vocab.idx2word.items()},
+                "pad_token_id": vocab.pad_token_id,
+                "bos_token_id": vocab.bos_token_id,
+                "eos_token_id": vocab.eos_token_id,
+                "unk_token_id": vocab.unk_token_id,
+            }
+            with open(vocab_json_path, "w", encoding="utf-8") as f:
+                import json
 
-    # Visualize predictions
-    print("\n=== VISUALIZING PREDICTIONS ===")
-    visualize_predictions(results, SAVE_PATH, num_samples=10)
-    print(f"Visualization saved to ./{SAVE_PATH}/")
+                json.dump(vocab_dict, f, ensure_ascii=False, indent=2)
 
+            # Copy config if exists
+            project_config = os.path.join(PROJECT_ROOT, "configs/train_config.yaml")
+            config_dest = os.path.abspath(os.path.join(OUTPUT_DIR_ABS, "config.yaml"))
+            if os.path.exists(project_config):
+                import shutil
+
+                shutil.copy(project_config, config_dest)
+            else:
+                config_dest = None
+
+            # Save metrics.json
+            metrics_json = {
+                "exact_match": float(metrics.get("Exact Match", 0.0)),
+                "mean_bleu": float(metrics.get("Mean BLEU", 0.0)),
+                "mean_rouge_l": float(metrics.get("Mean ROUGE-L", 0.0)) if metrics.get("Mean ROUGE-L") is not None else None,
+            }
+            metrics_json_path = os.path.join(OUTPUT_DIR_ABS, "metrics.json")
+            with open(metrics_json_path, "w", encoding="utf-8") as f:
+                json.dump(metrics_json, f, indent=2)
+
+            # Log results CSV and visualizations
+            if os.path.exists(OUTPUT_CSV):
+                tracker.log_artifact(os.path.abspath(OUTPUT_CSV))
+            # ensure artifacts uploaded
+            tracker.log_artifact(vocab_json_path)
+            if config_dest and os.path.exists(config_dest):
+                tracker.log_artifact(config_dest)
+            tracker.log_artifact(metrics_json_path)
+            tracker.log_artifacts_dir(os.path.abspath(SAVE_PATH))
+
+            # Log and register a pyfunc model with artifacts (checkpoint + vocab + config)
+            try:
+                import mlflow.pyfunc
+                from src.models.mlflow_pyfunc import VQAWrapper
+
+                registered_name = "VQA-TRANS"
+                artifacts = {"checkpoint": os.path.abspath(CHECKPOINT_PATH), "vocab": os.path.abspath(vocab_json_path)}
+                if config_dest:
+                    artifacts["config"] = os.path.abspath(config_dest)
+
+                mlflow.pyfunc.log_model(
+                    artifact_path="model",
+                    python_model=VQAWrapper(),
+                    artifacts=artifacts,
+                    code_paths=[os.path.join(PROJECT_ROOT, "src")],
+                    registered_model_name=registered_name,
+                )
+
+                run_id = tracker._run.info.run_id
+                print(f"[MLflow] Logged and registered pyfunc model under name: {registered_name} (run {run_id})")
+            except Exception as e:
+                print("[MLflow] Failed to log/register pyfunc model:", e)
+    except Exception as e:
+        print("[MLflow] Evaluation logging skipped due to:", e)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        sys.exit(1)
